@@ -351,7 +351,7 @@ button:focus-visible,[role="button"]:focus-visible,.pos-main:focus-visible{outli
 </style>
 <script>
 (function(){
-  var VER='5.2';
+  var VER='5.3';
   var stored=sessionStorage.getItem('tw_sepa_ver');
   if(stored!==VER){
     sessionStorage.setItem('tw_sepa_ver',VER);
@@ -552,7 +552,7 @@ button:focus-visible,[role="button"]:focus-visible,.pos-main:focus-visible{outli
       <div>
         <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.08em">賣出張數</div>
         <div style="display:flex;gap:8px;align-items:center">
-          <input type="number" id="tp-inp-lots" inputmode="numeric" min="1"
+          <input type="number" id="tp-inp-lots" inputmode="decimal" min="0.001" step="0.001"
             style="flex:1;background:var(--card);border:1px solid var(--bdr2);border-radius:10px;
             padding:12px 14px;font-family:var(--mono);font-size:16px;color:var(--text);
             outline:none;-webkit-appearance:none;appearance:none">
@@ -613,7 +613,7 @@ button:focus-visible,[role="button"]:focus-visible,.pos-main:focus-visible{outli
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div>
         <div class="ct-field-lbl">張數</div>
-        <input type="number" id="ct-lots" class="ct-input" inputmode="numeric" min="1" placeholder="1">
+        <input type="number" id="ct-lots" class="ct-input" inputmode="decimal" min="0.001" step="0.001" placeholder="1">
       </div>
       <div>
         <div class="ct-field-lbl">價格 (NT$)</div>
@@ -690,6 +690,15 @@ var vcpLoading = false;
 var pricesFetched = Object.keys(prices).length > 0;
 var stopMode = 'pct';
 var tradeLog = store.get('tw_sepa_trade_log') || [];
+
+// 清掉已無持倉的分批階段，否則同一檔再買回來會被當成 T1 已執行，+20% 時不會提醒
+(function(){
+  var changed=false;
+  Object.keys(tpPhase).forEach(function(ticker){
+    if(!lots.find(function(l){return l.ticker===ticker;})){ delete tpPhase[ticker]; changed=true; }
+  });
+  if(changed) store.set('tw_sepa_tp_phase', tpPhase);
+}());
 
 Object.keys(vcpCache).forEach(function(ticker){
   if(vcpCache[ticker] && vcpCache[ticker].data) vcpData[ticker] = vcpCache[ticker].data;
@@ -815,6 +824,13 @@ function displayTicker(ticker){
   return ticker.replace('.TWO','').replace('.TW','');
 }
 
+// 張數可以是小數（零股：0.05 張 = 50 股），一律對齊到 1 股
+function r3(n){ return Math.round(n*1000)/1000; }
+// 分批張數：滿 n 張才用整張，不足就拆零股，否則 1 張的 ⅓ 會變成整張賣光
+function lotPart(total,n){
+  return total%1===0&&total>=n ? Math.ceil(total/n) : Math.min(total,Math.ceil(r3(total*1000/n))/1000);
+}
+
 // ── Group lots ────────────────────────────────────
 function getGroups(){
   var map={};
@@ -824,17 +840,16 @@ function getGroups(){
     if(!map[t]) map[t]={ticker:t,lots:[],totalLots:0,totalShares:0,totalCost:0,minStop:Infinity};
     map[t].lots.push(lot);
     map[t].totalLots   += lot.lots||0;
-    map[t].totalShares += (lot.lots||0)*1000;
+    map[t].totalShares += Math.round((lot.lots||0)*1000);
     map[t].totalCost   += lot.entry*(lot.lots||0)*1000;
     map[t].minStop = Math.min(map[t].minStop, lot.stop);
   });
   Object.keys(map).forEach(function(t){
     var g=map[t];
+    g.totalLots=r3(g.totalLots);
     g.avgEntry = g.totalCost / g.totalShares;
     var sw=0; g.lots.forEach(function(l){ sw+=l.stop*(l.lots||0)*1000; }); g.avgStop=sw/g.totalShares;
     g.firstDate = g.lots.reduce(function(a,b){ return a.date<b.date?a:b; }).date;
-    g.soldLots = (tradeLog||[]).filter(function(tr){return tr.ticker===t&&tr.action.indexOf('SELL')===0;}).reduce(function(s,tr){return s+(tr.lots||0);},0);
-    g.initialLots = g.totalLots + g.soldLots;
     g.notes = g.lots.filter(function(l){ return l.notes; }).map(function(l){ return l.notes; }).join(' · ');
   });
   return Object.values(map).sort(function(a,b){ return a.ticker.localeCompare(b.ticker); });
@@ -1261,14 +1276,16 @@ function buildAnalysis(g, pd){
 // ── Take Profit Plan（台幣版）────────────────────
 function buildTPPlan(g, cur){
   var entry=g.avgEntry, stop=g.avgStop, shares=g.totalShares, remainingLots=g.totalLots;
-  var baseLots=g.initialLots||remainingLots;
+  var phase=tpPhase[g.ticker]||0;
+  var t1sh=lotPart(remainingLots,3);
+  var t2sh=lotPart(remainingLots,phase>=1?2:3);   // T1 出過後，剩下的一半就是原本的 ⅓
   var tickerAttr=esc(g.ticker);
   var maxLoss=Math.max(0,Math.round((entry-stop)*shares));
   if(remainingLots<=0) return '';
   var pp=cur?(cur-entry)/entry*100:0;
   var tiers=[
-    {num:'T1',pct:.20,sh:Math.min(remainingLots,Math.ceil(baseLots/3)),label:'第一止盈',col:'var(--amber)',cls:'t1',action:'出 ⅓，停損移至成本+2%'},
-    {num:'T2',pct:.40,sh:Math.min(remainingLots,Math.ceil(baseLots/3)),label:'中段獲利',col:'var(--grn2)',cls:'t2',action:'再出 ⅓，停損移至+20%'},
+    {num:'T1',pct:.20,sh:t1sh,label:'第一止盈',col:'var(--amber)',cls:'t1',action:'出 ⅓，停損移至成本+2%'},
+    {num:'T2',pct:.40,sh:t2sh,label:'中段獲利',col:'var(--grn2)',cls:'t2',action:'再出 ⅓，停損移至+20%'},
     {num:'T3',pct:.60,sh:remainingLots,label:'主力目標',col:'var(--green)',cls:'t3',action:'剩餘出場或跟進停損'},
     {num:'T4',pct:1.00,sh:remainingLots,label:'超級績效',col:'var(--purp)',cls:'t4',action:'強勢特例，緊跟支撐'},
   ];
@@ -1312,9 +1329,6 @@ function buildTPPlan(g, cur){
     +'</div>';
 
   // ── Quick action buttons ──────────────────────────
-  var phase=tpPhase[g.ticker]||0;
-  var t1sh=Math.min(remainingLots,Math.ceil(baseLots/3));
-  var t2sh=Math.min(remainingLots,Math.ceil(baseLots/3));
   var t3sh=remainingLots;
   var actions=[
     {label:'T1 出 ⅓',sub:'出 '+t1sh+' 張\n停損→成本+2%',cls:'t1-btn',phase:1},
@@ -1615,6 +1629,7 @@ function renderCard(card, g){
     }
     if(g.notes) detailHtml+='<div class="pos-notes">📝 '+esc(g.notes)+'</div>';
     detailHtml+='<div class="detail-actions">'
+      +'<button type="button" class="btn-sm" data-action="edit-stop" data-ticker="'+tickerAttr+'">📌 調整停損</button>'
       +'<button type="button" class="btn-sm btn-custom" data-action="custom-trade" data-ticker="'+tickerAttr+'">📝 自訂交易</button>'
       +'<button type="button" class="btn-sm danger" data-action="delete-all" data-ticker="'+tickerAttr+'">🗑 清除 '+esc(disp)+' 所有部位</button>'
       +'</div>';
@@ -1665,14 +1680,15 @@ function openTpModal(ticker, phase){
 
   var entry=group.avgEntry;
   var totalLots=group.totalLots;
-  var baseLots=group.initialLots||totalLots;
+  var curPhase=tpPhase[ticker]||0;
   var curPrice=(prices[ticker]&&prices[ticker].price)||null;
-  var defaultLots= phase===1 ? Math.min(totalLots,Math.ceil(baseLots/3))
-                 : phase===2 ? Math.min(totalLots,Math.ceil(baseLots/3))
+  var defaultLots= phase===1 ? lotPart(totalLots,3)
+                 : phase===2 ? lotPart(totalLots,curPhase>=1?2:3)
                  : totalLots;
   var newStopPrice= phase===1 ? Math.round(entry*1.02*10)/10
                   : phase===2 ? Math.round(entry*1.20*10)/10
                   : Math.round(entry*1.40*10)/10;
+  newStopPrice=Math.max(newStopPrice,group.avgStop);
   var phaseCol= phase===1?'var(--amber)': phase===2?'var(--grn2)':'var(--green)';
   var phaseLabel= phase===1?'T1 出 ⅓': phase===2?'T2 再出 ⅓':'T3 清倉';
   var disp=displayTicker(ticker);
@@ -1710,17 +1726,17 @@ function openTpModal(ticker, phase){
   priceInp.value=curPrice?f2(curPrice,1):f2(entry,1);
 
   function updatePreview(){
-    var lt=parseInt(lotsInp.value)||0;
+    var lt=r3(parseFloat(lotsInp.value)||0);
     var pr=parseFloat(priceInp.value)||0;
     var preview=document.getElementById('tp-modal-preview');
     if(lt>0&&pr>0){
       var pnl=Math.round(lt*1000*(pr-entry));
       var pct=((pr-entry)/entry*100).toFixed(1);
-      var rem=Math.max(0,totalLots-lt);
+      var rem=r3(Math.max(0,totalLots-lt));
       preview.style.display='block';
       preview.innerHTML=
         '賣出 <strong style="color:var(--text)">'+lt+' 張</strong> @ <strong style="color:var(--text)">NT$'+f2(pr,1)+'</strong><br>'
-        +'實現損益：<strong style="color:'+(pnl>=0?'var(--green)':'var(--red)')+'">'+twd(pnl)+'</strong> (+'+pct+'%)<br>'
+        +'實現損益：<strong style="color:'+(pnl>=0?'var(--green)':'var(--red)')+'">'+twd(pnl)+'</strong> ('+(pnl>=0?'+':'')+pct+'%)<br>'
         +'剩餘持倉：<strong style="color:var(--text)">'+rem+' 張</strong>';
     } else {
       preview.style.display='none';
@@ -1742,11 +1758,11 @@ function openTpModal(ticker, phase){
   document.getElementById('tp-modal-confirm').addEventListener('click', function(){
     var ticker=overlay.dataset.ticker;
     var phase=parseInt(overlay.dataset.phase);
-    var totalLots=parseInt(overlay.dataset.totalLots);
-    var lt=parseInt(document.getElementById('tp-inp-lots').value)||0;
+    var totalLots=parseFloat(overlay.dataset.totalLots);
+    var lt=r3(parseFloat(document.getElementById('tp-inp-lots').value)||0);
     var pr=parseFloat(document.getElementById('tp-inp-price').value)||0;
     if(!ticker||isNaN(phase)){ toast('⚠️ 資料錯誤'); return; }
-    if(lt<=0||lt>totalLots){ toast('⚠️ 張數無效（1 ~ '+totalLots+'）'); return; }
+    if(lt<=0||lt>totalLots){ toast('⚠️ 張數無效（0.001 ~ '+totalLots+'）'); return; }
     if(pr<=0){ toast('⚠️ 請輸入賣出價格'); return; }
     overlay.classList.remove('show');
     executeTpAction(ticker, phase, lt, pr);
@@ -1776,15 +1792,16 @@ function executeTpAction(ticker, phase, sellLots, sellPrice){
       lots=lots.filter(function(l){return l.id!==lot.id;});
     } else {
       var idx=lots.findIndex(function(l){return l.id===lot.id;});
-      if(idx>=0) lots[idx].lots-=canTake;
+      if(idx>=0) lots[idx].lots=r3(lots[idx].lots-canTake);
     }
-    removed+=canTake;
+    removed=r3(removed+canTake);
   });
 
   // Move stops + set phase
   var newStop= phase===1 ? Math.round(entry*1.02*10)/10
              : phase===2 ? Math.round(entry*1.20*10)/10
              : Math.round(entry*1.40*10)/10;
+  newStop=Math.max(newStop,group.avgStop);   // 手動調高過的停損不能被分批止盈拉回來
 
   var remaining=lots.filter(function(l){return l.ticker===ticker;});
   if(remaining.length>0){
@@ -1801,7 +1818,7 @@ function executeTpAction(ticker, phase, sellLots, sellPrice){
     date:localToday(),
     action:'SELL_T'+phase,
     lots:sellLots, price:sellPrice,
-    entry:entry,
+    entry:entry, entryDate:group.firstDate,
     pnl:Math.round(sellLots*1000*(sellPrice-entry)),
     pct:Math.round((sellPrice-entry)/entry*10000)/100
   });
@@ -1814,9 +1831,25 @@ function executeTpAction(ticker, phase, sellLots, sellPrice){
   if(remaining.length===0){
     toast('✅ '+disp+' 已清倉 · 實現 '+twd(pnl));
   } else {
-    var remLots=remaining.reduce(function(s,l){return s+(l.lots||0);},0);
+    var remLots=r3(remaining.reduce(function(s,l){return s+(l.lots||0);},0));
     toast('✅ T'+phase+' 完成 · 賣 '+sellLots+' 張 @ NT$'+f2(sellPrice,1)+' · 停損→NT$'+f2(newStop,1)+' · 剩 '+remLots+' 張');
   }
+}
+
+// ── 調整停損（整檔所有批次套用同一個價位）──────────
+function editStop(ticker){
+  var group=getGroups().find(function(g){return g.ticker===ticker;});
+  if(!group){ toast('⚠️ 找不到持倉'); return; }
+  var name=displayTicker(ticker), cur=(prices[ticker]&&prices[ticker].price)||null;
+  var raw=prompt(name+' 新的停損價（目前均停 NT$'+f2(group.avgStop,1)+(cur?'，現價 NT$'+f2(cur,1):'')+'）\n會套用到這檔所有買入批次', f2(group.avgStop,1));
+  if(raw===null) return;
+  var stop=Math.round(pnv(raw)*10)/10;
+  if(!(stop>0)){ toast('⚠️ 請輸入有效的停損價'); return; }
+  if(cur&&stop>=cur){ toast('⚠️ 停損價必須低於現價 NT$'+f2(cur,1)); return; }
+  if(stop<group.avgStop-0.005&&!confirm('新停損 NT$'+f2(stop,1)+' 比目前低，會放大這筆的風險。確定要下移嗎？')) return;
+  lots.forEach(function(l){ if(l.ticker===ticker) l.stop=stop; });
+  saveLots(); renderAll();
+  toast('✅ '+name+' 停損已改為 NT$'+f2(stop,1));
 }
 
 // ── Custom Trade Modal (台股版) ───────────────────
@@ -1851,8 +1884,8 @@ function openCustomTradeModal(ticker){
 
 function setCtMode(mode){
   ctMode=mode;
-  document.getElementById('ct-tab-sell').className='ct-tab'+(mode==='sell'?' active sell':'sell');
-  document.getElementById('ct-tab-buy').className='ct-tab'+(mode==='buy'?' active buy':'buy');
+  document.getElementById('ct-tab-sell').className='ct-tab'+(mode==='sell'?' active sell':' sell');
+  document.getElementById('ct-tab-buy').className='ct-tab'+(mode==='buy'?' active buy':' buy');
   document.getElementById('ct-confirm').style.background=mode==='sell'?'var(--amber)':'var(--blue)';
   updateCtPreview();
 }
@@ -1860,8 +1893,8 @@ function setCtMode(mode){
 function updateCtPreview(){
   var overlay=document.getElementById('ct-modal');
   var entry=parseFloat(overlay.dataset.entry)||0;
-  var totalLots=parseInt(overlay.dataset.totalLots)||0;
-  var lt=parseInt(document.getElementById('ct-lots').value)||0;
+  var totalLots=parseFloat(overlay.dataset.totalLots)||0;
+  var lt=r3(parseFloat(document.getElementById('ct-lots').value)||0);
   var pr=parseFloat(document.getElementById('ct-price').value)||0;
   var preview=document.getElementById('ct-preview');
   if(lt>0&&pr>0){
@@ -1869,7 +1902,7 @@ function updateCtPreview(){
     if(ctMode==='sell'){
       var pnl=Math.round(lt*1000*(pr-entry));
       var pct=entry>0?((pr-entry)/entry*100).toFixed(1):'—';
-      var rem=Math.max(0,totalLots-lt);
+      var rem=r3(Math.max(0,totalLots-lt));
       preview.innerHTML='賣出 <strong style="color:var(--text)">'+lt+' 張</strong> @ NT$'+f2(pr,1)+'<br>'
         +'實現損益：<strong style="color:'+(pnl>=0?'var(--green)':'var(--red)')+'">'+twd(Math.abs(pnl))+(pnl>=0?' 獲利':' 虧損')+'</strong> ('+pct+'%)<br>'
         +'剩餘持倉：<strong style="color:var(--text)">'+rem+' 張</strong>';
@@ -1898,16 +1931,16 @@ function executeCustomTrade(ticker,mode,sellLots,price,date,notes){
         lots=lots.filter(function(l){return l.id!==lot.id;});
       } else {
         var idx=lots.findIndex(function(l){return l.id===lot.id;});
-        if(idx>=0) lots[idx].lots-=canTake;
+        if(idx>=0) lots[idx].lots=r3(lots[idx].lots-canTake);
       }
-      removed+=canTake;
+      removed=r3(removed+canTake);
     });
     var remaining=lots.filter(function(l){return l.ticker===ticker;});
     if(remaining.length===0){delete tpPhase[ticker];if(expanded===ticker)expanded=null;}
     var pnl=Math.round(sellLots*1000*(price-entry));
     tradeLog.unshift({
       id:uid(),ticker:ticker,date:date,action:'SELL_CUSTOM',
-      lots:sellLots,price:price,entry:entry,
+      lots:sellLots,price:price,entry:entry,entryDate:group.firstDate,
       pnl:pnl,pct:Math.round((price-entry)/entry*10000)/100,
       notes:notes||''
     });
@@ -1941,8 +1974,8 @@ function executeCustomTrade(ticker,mode,sellLots,price,date,notes){
 
   document.getElementById('ct-confirm').addEventListener('click',function(){
     var ticker=overlay.dataset.ticker;
-    var totalLots=parseInt(overlay.dataset.totalLots)||0;
-    var lt=parseInt(document.getElementById('ct-lots').value)||0;
+    var totalLots=parseFloat(overlay.dataset.totalLots)||0;
+    var lt=r3(parseFloat(document.getElementById('ct-lots').value)||0);
     var pr=parseFloat(document.getElementById('ct-price').value)||0;
     var date=document.getElementById('ct-date').value||localToday();
     var notes=document.getElementById('ct-notes').value.trim();
@@ -2007,7 +2040,7 @@ function addLot(){
   var raw=(document.getElementById('f-ticker').value||'').trim();
   var market=document.getElementById('f-market').value||'.TW';
   var ticker=normalizeTicker(raw, market);
-  var entry=pn('f-entry'),lotsNum=pn('f-lots'),stopRaw=pn('f-stop');
+  var entry=pn('f-entry'),lotsNum=r3(pn('f-lots')),stopRaw=pn('f-stop');
   var date=document.getElementById('f-date').value, notes=(document.getElementById('f-notes').value||'').trim();
   if(!raw){ toast('⚠️ 請輸入股票代號'); return; }
   if(!isValidTicker(ticker)){ toast('⚠️ 股票代號格式需為 2330、2330.TW 或 2330.TWO'); return; }
@@ -2024,6 +2057,7 @@ function addLot(){
   }
   var lot={id:uid(),ticker:ticker,entry:entry,lots:lotsNum,initialLots:lotsNum,stop:stop,
     date:date||localToday(),notes:notes};
+  if(!lots.find(function(l){return l.ticker===ticker;})){ delete tpPhase[ticker]; saveTpPhase(); }
   lots.unshift(lot); saveLots();
   ['f-ticker','f-entry','f-lots','f-stop','f-notes'].forEach(function(id){ document.getElementById(id).value=''; });
   document.getElementById('stop-hint').textContent='';
@@ -2044,9 +2078,10 @@ document.getElementById('pos-wrap').addEventListener('click', function(e){
     var ticker=lotDel.getAttribute('data-ticker');
     var lot=lots.find(function(l){return l.id===lotId;});
     if(!lot)return;
+    if(!confirm('確定要刪除 '+displayTicker(ticker)+' '+lot.date+' 的買入（'+lot.lots+' 張 @ NT$'+f2(lot.entry,1)+'）嗎？此操作無法復原。')) return;
     lots=lots.filter(function(l){return l.id!==lotId;});
+    if(!lots.find(function(l){return l.ticker===ticker;})){ delete tpPhase[ticker]; saveTpPhase(); expanded=null; }
     saveLots();
-    if(!lots.find(function(l){return l.ticker===ticker;})) expanded=null;
     renderAll();
     toast('🗑 已刪除 '+displayTicker(ticker)+' '+lot.date+' 的交易');
     return;
@@ -2056,10 +2091,14 @@ document.getElementById('pos-wrap').addEventListener('click', function(e){
   var tradeDel=el.closest('[data-trade-id]');
   if(tradeDel){
     var tradeId=tradeDel.getAttribute('data-trade-id');
-    tradeLog=(tradeLog||[]).filter(function(t){return t.id!==tradeId;});
+    var trade=tradeLog.find(function(t){return t.id===tradeId;});
+    if(!trade)return;
+    var kind=trade.action==='BUY_ADD'?'加碼':'賣出';
+    if(!confirm('確定要刪除 '+displayTicker(trade.ticker)+' '+trade.date+' 的'+kind+'記錄（'+trade.lots+' 張 @ NT$'+f2(trade.price,1)+'）嗎？只會刪除記錄，不會改變持股。此操作無法復原。')) return;
+    tradeLog=tradeLog.filter(function(t){return t.id!==tradeId;});
     store.set('tw_sepa_trade_log', tradeLog);
     renderAll();
-    toast('🗑 已刪除賣出記錄');
+    toast('🗑 已刪除'+kind+'記錄');
     return;
   }
 
@@ -2067,12 +2106,17 @@ document.getElementById('pos-wrap').addEventListener('click', function(e){
   if(btn){
     var action=btn.getAttribute('data-action'),ticker=btn.getAttribute('data-ticker');
     if(action==='delete-all'){
+      var own=lots.filter(function(l){return l.ticker===ticker;});
+      var total=r3(own.reduce(function(s,l){return s+(l.lots||0);},0));
+      if(!confirm('確定要清除 '+displayTicker(ticker)+' 所有部位（'+own.length+' 筆，共 '+total+' 張）嗎？此操作無法復原。')) return;
       lots=lots.filter(function(l){return l.ticker!==ticker;});
       delete tpPhase[ticker];
       expanded=null; saveLots(); saveTpPhase(); renderAll();
       toast('🗑 '+displayTicker(ticker)+' 所有部位已清除');
     } else if(action==='custom-trade'){
       openCustomTradeModal(ticker);
+    } else if(action==='edit-stop'){
+      editStop(ticker);
     }
     return;
   }
@@ -2132,7 +2176,7 @@ document.getElementById('btn-save-settings').addEventListener('click', function(
 });
 document.getElementById('btn-clear-all').addEventListener('click', function(){
   if(!confirm('確定要清除所有台股持倉嗎？此操作無法復原。')) return;
-  lots=[]; expanded=null; saveLots(); renderAll();
+  lots=[]; tpPhase={}; expanded=null; saveLots(); saveTpPhase(); renderAll();
   toast('🗑 所有持倉已清除');
 });
 
@@ -2149,6 +2193,14 @@ document.getElementById('btn-export').addEventListener('click', function(){
   var phaseDesc = function(ph){
     return ph===0?'尚未分批':ph===1?'T1已執行（已出⅓，停損移至成本+2%）':
            ph===2?'T1+T2已執行（已出⅔，停損移至+20%）':'全數已出';
+  };
+
+  var exportTrade = function(t){
+    return {date:t.date, action:actionLabel(t.action),
+            lots:t.lots||0, price:t.price,
+            entry_price:t.entry||null, entry_date:t.entryDate||null,
+            realized_pnl_twd:t.pnl, pnl_pct:t.pct,
+            notes:t.notes||null};
   };
 
   var positions = groups.map(function(g){
@@ -2184,12 +2236,26 @@ document.getElementById('btn-export').addEventListener('click', function(){
         return {date:l.date, lots:l.lots||0, entry_price:l.entry,
                 stop_price:l.stop, notes:l.notes||null};
       }),
-      trade_history: tickerTrades.map(function(t){
-        return {date:t.date, action:actionLabel(t.action),
-                lots:t.lots||0, price:t.price,
-                realized_pnl_twd:t.pnl, pnl_pct:t.pct,
-                notes:t.notes||null};
-      })
+      trade_history: tickerTrades.map(exportTrade)
+    };
+  });
+
+  // 已清倉的股票另外列：少了它們，績效報告的勝率只看得到還在手上的部位
+  var held = {}, closedMap = {};
+  groups.forEach(function(g){ held[g.ticker]=1; });
+  tradeLog.forEach(function(t){
+    if(held[t.ticker]) return;
+    (closedMap[t.ticker]=closedMap[t.ticker]||[]).push(t);
+  });
+  var closedPositions = Object.keys(closedMap).sort().map(function(ticker){
+    var trades = closedMap[ticker];
+    return {
+      stock_id:      displayTicker(ticker),
+      ticker:        ticker,
+      realized_pnl_twd: Math.round(trades.reduce(function(s,t){
+        return t.action.indexOf('SELL')===0?s+t.pnl:s;
+      },0)*100)/100,
+      trade_history: trades.map(exportTrade)
     };
   });
 
@@ -2215,7 +2281,8 @@ document.getElementById('btn-export').addEventListener('click', function(){
       unrealized_pnl_twd: Math.round(totalValue-totalCost),
       total_realized_pnl_twd: Math.round(totalRealized)
     },
-    positions: positions
+    positions: positions,
+    closed_positions: closedPositions
   };
 
   document.getElementById('modal-json').textContent = JSON.stringify(exportData, null, 2);
