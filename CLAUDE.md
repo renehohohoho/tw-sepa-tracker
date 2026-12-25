@@ -21,6 +21,8 @@ Yahoo often returns today's daily bar with a `null` close for Taiwan symbols. `p
 
 TWSE / TPEX open-data endpoints and public CORS proxies (corsproxy.io, allorigins) are not usable from the browser; do not reintroduce them.
 
+**Export** (📋): the screener repo's agent and performance report read this JSON from a GitHub secret. `closed_positions` lists tickers no longer held; keep it, or closed losers disappear from the win rate. The TP phase must be cleared whenever a ticker's last lot goes, and executing a TP never lowers a stop that is already higher. Lots may be fractional (odd lots, 0.001 = 1 share): never `parseInt` them, and use `lotPart()` for ⅓ / ½ splits.
+
 ## Conventions
 
 - Bump `VER` in the cache-buster script in `<head>` when shipping a change.
